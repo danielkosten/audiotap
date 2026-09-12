@@ -1,0 +1,7 @@
+audiotap
+audioprocs
+*.o
+AudioTap.app/Contents/MacOS/
+AudioTap.app/Contents/_CodeSignature/
+*.wav
+.DS_Store

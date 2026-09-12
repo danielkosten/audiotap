@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>dev.audiotap.audiotap</string>
+	<key>CFBundleExecutable</key>
+	<string>audiotap</string>
+	<key>CFBundleName</key>
+	<string>AudioTap</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Records system audio so it can be transcribed locally.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Records your own side of the conversation for transcription.</string>
+</dict>
+</plist>
