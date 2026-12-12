@@ -39,10 +39,14 @@ let logHandle: FileHandle? = {
     return handle
 }()
 
+let logLock = NSLock()
+
 func log(_ s: String) {
     let line = "\(Date()) \(s)"
-    print(line); fflush(stdout)
-    logHandle?.write((line + "\n").data(using: .utf8)!)
+    logLock.withLock {
+        print(line); fflush(stdout)
+        logHandle?.write((line + "\n").data(using: .utf8)!)
+    }
 }
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -424,6 +428,7 @@ struct HotkeyGuard {
     mutating func sessionBegan(at t: Double) { sessionStart = t; stopped = false; combo = false; firstTapUp = nil }
     mutating func sessionEnded() { sessionStart = nil; stopped = false; firstTapUp = nil }
     mutating func otherKeyPressed() { combo = true }
+    var inSession: Bool { sessionStart != nil }
 
     mutating func handle(down: Bool, at now: Double) -> Verdict {
         if down {
@@ -451,50 +456,109 @@ struct HotkeyGuard {
 }
 // MARK: - end HotkeyGuard
 
-/// Feeds Control (and other key) events from a CGEventTap into HotkeyGuard.
+/// Feeds Control (and other key) events from CGEventTaps into HotkeyGuard.
+///
+/// The taps run on their own thread, never the main one: a tap that can hold keys back makes
+/// every Control press wait for its answer, so it must never queue behind the panel, the audio
+/// engine or the speech service. Other keys go through a listen-only tap, which macOS never
+/// waits for.
 final class ControlWatch {
-    var rules = HotkeyGuard(doubleTap: hotkey == "double-control")
+    private var rules = HotkeyGuard(doubleTap: hotkey == "double-control")
+    private let lock = NSLock()
     var onStop: () -> Void = {}
-    fileprivate var tap: CFMachPort?
+    fileprivate var controlTap: CFMachPort?
+    fileprivate var keyTap: CFMachPort?
 
-    func sessionBegan() { rules.sessionBegan(at: ProcessInfo.processInfo.systemUptime) }
-    func sessionEnded() { rules.sessionEnded() }
+    func sessionBegan() { lock.withLock { rules.sessionBegan(at: ProcessInfo.processInfo.systemUptime) } }
+    func sessionEnded() { lock.withLock { rules.sessionEnded() } }
 
-    func install() {
-        let mask = CGEventMask(1 << CGEventType.flagsChanged.rawValue) | CGEventMask(1 << CGEventType.keyDown.rawValue)
-        let me = Unmanaged.passUnretained(self).toOpaque()
-        tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-                                eventsOfInterest: mask, callback: { _, type, event, info in
-            let watch = Unmanaged<ControlWatch>.fromOpaque(info!).takeUnretainedValue()
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                if let t = watch.tap { CGEvent.tapEnable(tap: t, enable: true) }
-                return Unmanaged.passUnretained(event)
+    private var idleUps: [Double] = []
+
+    fileprivate func control(down: Bool) -> HotkeyGuard.Verdict {
+        let now = ProcessInfo.processInfo.systemUptime
+        return lock.withLock {
+            // Outside a dictation, note each quick double tap: if no "pill … tucked" follows,
+            // the keys arrived and Raycast did not start.
+            if !rules.inSession && !down {
+                idleUps = (idleUps + [now]).filter { now - $0 <= HotkeyGuard.doubleTapWindow }
+                if idleUps.count == 2 { log("double Control pressed, no dictation on screen yet") }
             }
-            // Never hold back other keys: Raycast reads Cmd+Return and Cmd+Esc after this tap
-            // (tested 2026-12-12), so holding them back would take them from Raycast too.
-            if type == .keyDown { watch.rules.otherKeyPressed(); return Unmanaged.passUnretained(event) }
-            let key = event.getIntegerValueField(.keyboardEventKeycode)
-            guard key == 59 || key == 62 else { return Unmanaged.passUnretained(event) }
-            let down = event.flags.contains(.maskControl)
-            switch watch.rules.handle(down: down, at: ProcessInfo.processInfo.systemUptime) {
-            case .pass:
-                return Unmanaged.passUnretained(event)
-            case .passAndStop:
-                watch.onStop()
-                return Unmanaged.passUnretained(event)
-            case .swallow:
-                log("held back Control \(down ? "down" : "up") while Raycast was finishing")
-                return nil
-            }
-        }, userInfo: me)
-        if let tap {
-            CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
-            log("control watch on")
-        } else {
-            log("control watch unavailable (needs Accessibility)")
+            return rules.handle(down: down, at: now)
         }
     }
+    fileprivate func otherKey() { lock.withLock { rules.otherKeyPressed() } }
+
+    func install() {
+        let ready = DispatchSemaphore(value: 0)
+        let thread = Thread { [self] in
+            let me = Unmanaged.passUnretained(self).toOpaque()
+            controlTap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                eventsOfInterest: CGEventMask(1 << CGEventType.flagsChanged.rawValue),
+                callback: { _, type, event, info in
+                    let watch = Unmanaged<ControlWatch>.fromOpaque(info!).takeUnretainedValue()
+                    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                        log("control tap was switched off by macOS (\(type == .tapDisabledByTimeout ? "too slow" : "user input")); back on")
+                        if let t = watch.controlTap { CGEvent.tapEnable(tap: t, enable: true) }
+                        return Unmanaged.passUnretained(event)
+                    }
+                    let key = event.getIntegerValueField(.keyboardEventKeycode)
+                    guard key == 59 || key == 62 else { return Unmanaged.passUnretained(event) }
+                    let down = event.flags.contains(.maskControl)
+                    switch watch.control(down: down) {
+                    case .pass:
+                        return Unmanaged.passUnretained(event)
+                    case .passAndStop:
+                        DispatchQueue.main.async { watch.onStop() }
+                        return Unmanaged.passUnretained(event)
+                    case .swallow:
+                        log("held back Control \(down ? "down" : "up") while Raycast was finishing")
+                        return nil
+                    }
+                }, userInfo: me)
+            // Never hold back other keys: Raycast reads Cmd+Return and Cmd+Esc after these taps
+            // (tested 2026-12-12), so holding them back would take them from Raycast too.
+            keyTap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
+                eventsOfInterest: CGEventMask(1 << CGEventType.keyDown.rawValue),
+                callback: { _, type, event, info in
+                    let watch = Unmanaged<ControlWatch>.fromOpaque(info!).takeUnretainedValue()
+                    if type == .keyDown { watch.otherKey() }
+                    else if let t = watch.keyTap { CGEvent.tapEnable(tap: t, enable: true) }
+                    return Unmanaged.passUnretained(event)
+                }, userInfo: me)
+            for tap in [controlTap, keyTap].compactMap({ $0 }) {
+                CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            ready.signal()
+            CFRunLoopRun()
+        }
+        thread.name = "control-watch"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        ready.wait()
+        log(controlTap != nil ? "control watch on (own thread)" : "control watch unavailable (needs Accessibility)")
+    }
+}
+
+/// Logs when the main thread (panel, audio, speech) stops answering for over a second, so a
+/// freeze report can be matched to this app or ruled out.
+func watchMainThread() {
+    let queue = DispatchQueue(label: "main-watchdog", qos: .utility)
+    var lastBeat = ProcessInfo.processInfo.systemUptime
+    var reported = false
+    let beatLock = NSLock()
+    Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
+        beatLock.withLock { lastBeat = ProcessInfo.processInfo.systemUptime }
+    }
+    func check() {
+        let gap = ProcessInfo.processInfo.systemUptime - beatLock.withLock { lastBeat }
+        if gap > 1.0 && !reported { reported = true; log(String(format: "main thread stalled %.1fs", gap)) }
+        if gap <= 1.0 && reported { reported = false; log("main thread answering again") }
+        queue.asyncAfter(deadline: .now() + 0.5, execute: check)
+    }
+    queue.async(execute: check)
 }
 
 // MARK: - Wiring
@@ -523,6 +587,7 @@ final class Sidecar: NSObject, NSApplicationDelegate {
             self.live.stop()
             self.panel.startFinishing()
         }
+        watchMainThread()
         if mode == "raycast" { waitForAccessibility() }
         Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.tick() }
     }
