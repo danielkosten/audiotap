@@ -6,12 +6,13 @@ note-taker for macOS. It works on its own too.
 Record macOS **system audio** and the **microphone** to two separate WAV files, from the
 command line, with no kernel extension, no virtual audio driver, and no screen recording.
 
-Two small Swift tools:
+Three small Swift tools:
 
 | Tool | What it does | Permission it costs |
 |---|---|---|
 | `audiotap` | captures system output + mic to two WAVs | System Audio Recording Only, and Microphone |
 | `audioprocs` | lists which apps currently hold the mic, as JSON | **none** |
+| `dictation-sidecar` | shows your words live while any dictation tool runs (macOS 26+) | Microphone, Speech Recognition; Accessibility for Raycast mode |
 
 Requires macOS 14.2+ (Core Audio process taps) and Xcode command line tools. Built and run on
 macOS 26.
@@ -22,6 +23,56 @@ open -a "$PWD/AudioTap.app" --args /tmp/system.wav /tmp/mic.wav 600   # 600s, or
 ./audioprocs                                                          # one JSON array
 ./audioprocs --watch --heartbeat 10                                   # a line per change, forever
 ```
+
+## Start here
+
+```bash
+./setup.sh
+```
+
+It asks what you want and how you work, checks your Mac, and builds only what fits:
+
+- **Which macOS.** Meeting recording needs 14.2+; the live dictation panel needs 26+.
+- **What you want.** Record meetings, see your words live while you dictate, or both.
+- **Which dictation tool.** It lists the ones it finds (Raycast, Wispr Flow, Superwhisper,
+  TypeWhisper, MacWhisper, VoiceInk), or any other app you name, and sets the panel up for it.
+- **Start at login or not.**
+
+Then it builds, tells you which permission to grant where, and checks the result: a 5-second test
+recording that reports silent tracks, and for a dictation app, whether that app really holds the
+mic while you talk. `./setup.sh --dry-run` asks the same questions and changes nothing.
+
+## Live dictation panel (`dictation-sidecar`)
+
+Most dictation tools show a waveform while you talk and the words only at the end.
+`DictationSidecar.app` shows the words as you speak: a glass panel a fifth of the way down the
+screen, a glow line that follows your voice, and live text from Apple's on-device
+`SpeechTranscriber` (macOS 26+, no network, no key). It only displays; your tool still transcribes
+and pastes the real text.
+
+| Mode | For | How it knows you are dictating | Permissions |
+|---|---|---|---|
+| `raycast` | Raycast Dictation | follows Raycast's pill and tucks it behind the panel | Accessibility, Microphone, Speech Recognition |
+| `app <bundle-id>` | any other tool | that app holds the microphone (the signal `audioprocs` reads) | Microphone, Speech Recognition |
+
+```bash
+open -g -a "$PWD/DictationSidecar.app" --args raycast --hotkey control
+open -g -a "$PWD/DictationSidecar.app" --args app com.example.dictation
+```
+
+- **No early paste.** With `--hotkey control` (Raycast started by one Control press) or
+  `--hotkey double-control` (Control pressed twice), your stop press reaches Raycast as usual, and
+  every Control press after it is held back until the text is pasted, so a stray press can't
+  start a new dictation over the one still finishing. Pick the one that matches Raycast's hotkey:
+  with the wrong one, the guard holds back half of your stop.
+- **App mode needs a tool that opens the mic only while you dictate.** If the panel never goes
+  away, the tool keeps the mic open; most have a setting for that.
+- **The live text is English** (`en-US`). It is a preview: your tool's own transcript decides
+  what gets typed.
+- **Accessibility survives rebuilds only with a stable signature.** A plain ad-hoc build gets a new
+  one each time and macOS drops the grant without a word. `setup.sh` offers a local signing
+  certificate ("audiotap local signing"), which `build.sh` uses when it is there.
+- Log: `~/Library/Logs/audiotap/dictation-sidecar.log`. Restart: `./setup.sh --restart`.
 
 ## The thing you came here for
 

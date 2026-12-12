@@ -5,3 +5,6 @@ AudioTap.app/Contents/MacOS/
 AudioTap.app/Contents/_CodeSignature/
 *.wav
 .DS_Store
+dictation-sidecar
+DictationSidecar.app/Contents/MacOS/
+DictationSidecar.app/Contents/_CodeSignature/
