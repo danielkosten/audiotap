@@ -1,5 +1,8 @@
 # audiotap
 
+The recording half of [owlnotes](https://github.com/danielkosten/owlnotes), a meeting
+note-taker for macOS. It works on its own too.
+
 Record macOS **system audio** and the **microphone** to two separate WAV files, from the
 command line, with no kernel extension, no virtual audio driver, and no screen recording.
 
