@@ -76,8 +76,8 @@ struct TapInstallError: Error, CustomStringConvertible {
 
 func installMicTap(_ node: AVAudioInputNode, writer: TrackWriter) throws {
     if let failure = AudioTapObjCTry({
-        node.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, _ in
-            writer.write(buffer)
+        node.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, when in
+            writer.write(buffer, hostTime: when.isHostTimeValid ? when.hostTime : nil)
         }
     }) {
         throw TapInstallError(description: "installTap threw \(failure)")
@@ -153,6 +153,35 @@ func tapFormatOrNil(_ tapObjectID: AudioObjectID) -> AVAudioFormat? {
     return AVAudioFormat(streamDescription: &asbd)
 }
 
+/// The rate an aggregate device actually runs at, or nil if unreadable.
+func nominalSampleRate(_ deviceID: AudioObjectID) -> Double? {
+    var address = propertyAddress(kAudioDevicePropertyNominalSampleRate)
+    var rate = Float64(0)
+    var size = UInt32(MemoryLayout<Float64>.size)
+    guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &rate) == noErr,
+          rate > 0 else { return nil }
+    return rate
+}
+
+/// What the IO proc really receives: the tap's layout at the aggregate's rate.
+///
+/// The tap's own format always says 48 kHz. The aggregate runs at its output
+/// device's rate, which is 24 kHz for AirPods once a call opens their mic, and
+/// hands over that many samples a second. Trusting the tap stamps 24 kHz audio
+/// as 48 kHz: the other side plays at double speed and the file comes out half
+/// the meeting's length. Measured with the speakers at 44.1 kHz: tap says
+/// 48000, aggregate runs at 44100, about 44118 frames a second arrive.
+func deliveredFormat(tap tapObjectID: AudioObjectID, aggregate deviceID: AudioObjectID) -> AVAudioFormat? {
+    var address = propertyAddress(kAudioTapPropertyFormat)
+    var asbd = AudioStreamBasicDescription()
+    var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+    guard AudioObjectGetPropertyData(tapObjectID, &address, 0, nil, &size, &asbd) == noErr else {
+        return nil
+    }
+    if let rate = nominalSampleRate(deviceID) { asbd.mSampleRate = rate }
+    return AVAudioFormat(streamDescription: &asbd)
+}
+
 func tapFormat(_ tapObjectID: AudioObjectID) -> AVAudioFormat {
     guard let format = tapFormatOrNil(tapObjectID) else {
         die("tap returned a format AVAudioFormat cannot represent")
@@ -198,6 +227,8 @@ final class TrackWriter {
     private var errorReported = false
 
     private(set) var framesWritten: AVAudioFramePosition = 0
+    /// Host-clock second at which the last written audio ended.
+    private var expectedNext: Double?
 
     var sampleRate: Double { target.sampleRate }
 
@@ -207,10 +238,14 @@ final class TrackWriter {
         self.target = file.processingFormat
     }
 
-    func write(_ buffer: AVAudioPCMBuffer) {
+    /// `hostTime`: the capture timestamp the HAL stamped on this buffer, when
+    /// valid. It drives gap filling; arrival time would not do (a busy Mac
+    /// delivers late buffers in a burst, and padding those would add time).
+    func write(_ buffer: AVAudioPCMBuffer, hostTime: UInt64? = nil) {
         guard buffer.frameLength > 0 else { return }
         let payload = buffer.format == target ? buffer : converted(buffer)
         guard let payload else { return }
+        padGap(before: payload, hostTime: hostTime)
         do {
             try file.write(from: payload)
             framesWritten += AVAudioFramePosition(payload.frameLength)
@@ -220,6 +255,37 @@ final class TrackWriter {
             // Report once — this runs per audio buffer, so logging every failure
             // buries the real error under thousands of identical lines.
             report("\(label) write error: \(error)")
+        }
+    }
+
+    /// Keep the track on the wall clock across a dead stretch. A capture chain
+    /// that stops and later comes back (a mic rebuild, or a rate change after an
+    /// AirPods switch) would otherwise glue the two halves together, and every
+    /// word after the gap would sit early against the other track in a merge.
+    /// Timestamps are exact, so 50 ms is a safe floor.
+    private func padGap(before payload: AVAudioPCMBuffer, hostTime: UInt64?) {
+        guard let hostTime, hostTime > 0 else { return }
+        let start = AVAudioTime.seconds(forHostTime: hostTime)
+        defer { expectedNext = start + Double(payload.frameLength) / target.sampleRate }
+        guard let expected = expectedNext else { return }
+        let gap = start - expected
+        guard gap > 0.05 else { return }
+        if gap > 1.0 {
+            log("\(label) had no audio for \(String(format: "%.1f", gap)) s, padding with silence")
+        }
+        var remaining = AVAudioFrameCount(gap * target.sampleRate)
+        let chunk = AVAudioFrameCount(target.sampleRate)  // one second at a time
+        guard let silence = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: chunk) else { return }
+        while remaining > 0 {
+            silence.frameLength = min(chunk, remaining)  // fresh buffers are zero-filled
+            do {
+                try file.write(from: silence)
+                framesWritten += AVAudioFramePosition(silence.frameLength)
+            } catch {
+                report("\(label) silence pad error: \(error)")
+                return
+            }
+            remaining -= silence.frameLength
         }
     }
 
@@ -381,17 +447,23 @@ let deviceQueue = DispatchQueue(label: "audiotap.device")
 var ioProcID: AudioDeviceIOProcID?
 var outputSwitches = 0
 var stopping = false
+/// What the IO proc's raw buffers are. Read and written only on `writeQueue`,
+/// so a rate change can relabel the stream without tearing the chain down.
+var systemBufferFormat = format
 
 /// Attach the write block to `aggregateID` and start it. `bufferFormat` must be
-/// the tap's *current* format — it describes the raw buffer list the HAL hands
-/// us, and misdescribing it produces garbled audio rather than an error.
+/// what the HAL *delivers* (`deliveredFormat`): misdescribing the raw buffer
+/// list produces garbled or wrong-speed audio rather than an error.
 func attachAndStart(bufferFormat: AVAudioFormat) -> Bool {
+    writeQueue.sync { systemBufferFormat = bufferFormat }
     var proc: AudioDeviceIOProcID?
     let created = AudioDeviceCreateIOProcIDWithBlock(&proc, aggregateID, writeQueue) {
-        _, inputData, _, _, _ in
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: bufferFormat, bufferListNoCopy: inputData)
+        _, inputData, inputTime, _, _ in
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: systemBufferFormat,
+                                            bufferListNoCopy: inputData)
         else { return }
-        systemWriter.write(buffer)
+        let stamped = inputTime.pointee.mFlags.contains(.hostTimeValid)
+        systemWriter.write(buffer, hostTime: stamped ? inputTime.pointee.mHostTime : nil)
     }
     guard created == noErr, let proc else {
         log("create IO proc failed (OSStatus \(created))")
@@ -414,9 +486,40 @@ func detachIO() {
     ioProcID = nil
 }
 
-guard attachAndStart(bufferFormat: format) else {
+// MARK: - Follow the aggregate's sample rate
+
+var rateListenerAddress = propertyAddress(kAudioDevicePropertyNominalSampleRate)
+
+/// AirPods drop from 48 to 24 kHz when a call opens their mic, with no change
+/// of default device at all. So the aggregate's rate is watched directly and
+/// the stream relabelled in place. Must run on `deviceQueue`.
+func handleRateChange() {
+    guard !stopping, aggregateID != AudioObjectID(kAudioObjectUnknown),
+          let newFormat = deliveredFormat(tap: tapID, aggregate: aggregateID) else { return }
+    let changed = writeQueue.sync { () -> Bool in
+        guard newFormat.sampleRate != systemBufferFormat.sampleRate else { return false }
+        systemBufferFormat = newFormat
+        return true
+    }
+    if changed { log("system rate changed -> \(newFormat.sampleRate) Hz, relabelled in place") }
+}
+
+let rateListener: AudioObjectPropertyListenerBlock = { _, _ in handleRateChange() }
+
+func watchAggregateRate() {
+    let status = AudioObjectAddPropertyListenerBlock(aggregateID, &rateListenerAddress,
+                                                     deviceQueue, rateListener)
+    if status != noErr { log("could not watch the aggregate's sample rate (OSStatus \(status))") }
+}
+
+guard let initialFormat = deliveredFormat(tap: tapID, aggregate: aggregateID),
+      attachAndStart(bufferFormat: initialFormat) else {
     teardown()
     die("could not start the system-audio capture chain")
+}
+watchAggregateRate()
+if initialFormat.sampleRate != format.sampleRate {
+    log("system audio delivered at \(initialFormat.sampleRate) Hz, resampling to \(format.sampleRate) Hz")
 }
 
 // MARK: - Follow the default output device
@@ -456,13 +559,16 @@ func rebuildOutputChain(outputUID: String) -> Bool {
         }
         guard let newAggregate = createAggregate(around: outputUID) else { continue }
         aggregateID = newAggregate
-        guard let newFormat = tapFormatOrNil(tapID) else {
+        guard let newFormat = deliveredFormat(tap: tapID, aggregate: aggregateID) else {
             log("tap has no readable format after rebuild")
             AudioHardwareDestroyAggregateDevice(aggregateID)
             aggregateID = AudioObjectID(kAudioObjectUnknown)
             continue
         }
-        if attachAndStart(bufferFormat: newFormat) { return true }
+        if attachAndStart(bufferFormat: newFormat) {
+            watchAggregateRate()
+            return true
+        }
         AudioHardwareDestroyAggregateDevice(aggregateID)
         aggregateID = AudioObjectID(kAudioObjectUnknown)
     }
@@ -505,9 +611,10 @@ check(AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject
 
 // MARK: - Mic (your own voice, kept on its own track)
 
-let engine = AVAudioEngine()
-let inputNode = engine.inputNode
-let micFormat = inputNode.outputFormat(forBus: 0)
+// `var`: a mic rebuild swaps in a brand-new engine (see `rebuildMic`). Only
+// touched on `micQueue` after launch.
+var engine = AVAudioEngine()
+let micFormat = engine.inputNode.outputFormat(forBus: 0)
 var micWriter: TrackWriter?
 var micErrorReported = false
 
@@ -526,7 +633,7 @@ do {
     // call a format; let TrackWriter resample whatever turns up instead. And
     // go through the ObjC shim anyway, so the next surprise degrades to a
     // system-only recording instead of a crash report.
-    try installMicTap(inputNode, writer: writer)
+    try installMicTap(engine.inputNode, writer: writer)
     try engine.start()
 } catch {
     // A meeting recorded from the system side only is still worth having —
@@ -561,64 +668,68 @@ func scheduleMicRebuild(reason: String) {
     }
 }
 
-/// Must run on `micQueue`. `attempt` bounds the retry: right after a device
-/// change the new input can report a 0 Hz format for a few hundred ms, and
-/// starting an engine whose input device is not ready yet just fails — so we
-/// wait it out rather than pushing through, and give up after ~5 s.
+/// Fast retries for ~5 s (a new input can report 0 Hz for a few hundred ms),
+/// then one every 5 s for as long as the recording runs.
+let micFastAttempts = 12
+
+/// Must run on `micQueue`. Builds a FRESH engine every attempt and never gives
+/// up while recording.
+///
+/// Reusing the old engine loses the mic after a device switch: `start()` on it
+/// fails again and again with -10868 (kAudioUnitErr_FormatNotSupported, "Failed
+/// to initialize active nodes in input chain") because its graph still carries
+/// the old device's format, and a retry loop that gives up leaves the track dead
+/// until the next device change. Reproduced without AirPods by switching the
+/// built-in mic to 44.1 kHz mid-recording. A new engine negotiates against the
+/// current device exactly like a launch does, in the launch order: tap first,
+/// then start.
 func rebuildMic(reason: String, generation: Int, attempt: Int = 1) {
     guard let writer = micWriter, !micStopped, !stopping else { return }
     guard generation == micRebuildGeneration else { return }  // superseded
-    inputNode.removeTap(onBus: 0)
+    engine.inputNode.removeTap(onBus: 0)
     engine.stop()
 
-    // Read only to decide "is this device ready yet" and to log it — never to
+    let fresh = AVAudioEngine()
+    // Read only to decide "is this device ready yet" and to log it, never to
     // hand to installTap. See the launch-time install for why that is fatal.
-    let newFormat = inputNode.outputFormat(forBus: 0)
+    let newFormat = fresh.inputNode.outputFormat(forBus: 0)
     guard newFormat.sampleRate > 0, newFormat.channelCount > 0 else {
-        guard attempt < 12 else {
-            reportMicFailure("\(reason): input device never reported a usable format; "
-                + "mic track stops here")
-            return
-        }
-        micQueue.asyncAfter(deadline: .now() + 0.4) {
-            rebuildMic(reason: reason, generation: generation, attempt: attempt + 1)
-        }
+        retryMic(reason: reason, generation: generation, attempt: attempt,
+                 failure: "input device reports no usable format")
         return
     }
 
     do {
-        // Start first, install the tap second. Doing it the other way round —
-        // the order that works at launch — fails here with -10868
-        // (kAudioUnitErr_FormatNotSupported) out of
-        // InitializeActiveNodesInInputChain: the engine tries to wire up a graph
-        // that still carries the *old* device's format. Starting bare lets it
-        // re-negotiate against the new device, and a running engine accepts a
-        // tap just fine.
-        engine.reset()
-        engine.prepare()
-        try engine.start()
-        // Through the shim, never bare: this is where the 2026-09-01 recording
-        // died (SIGABRT out of InstallTapOnNode, 11 s into a 32-minute meeting).
-        // A failure here is now a retry, and after the retries a dead mic
-        // track — never a dead process. The system track keeps recording.
-        try installMicTap(inputNode, writer: writer)
+        // Through the shim, never bare: a bare installTap that throws aborts the
+        // process. A failure here is a retry, never a dead process. The system
+        // track keeps recording.
+        try installMicTap(fresh.inputNode, writer: writer)
+        try fresh.start()
+        engine = fresh
+        observeEngineConfiguration()
         // Counted here, not at the trigger: one device swap fires two signals
         // and only one rebuild survives coalescing.
         inputSwitches += 1
         let label = currentInputDeviceID.map(deviceLabel) ?? "unknown device"
         log("\(reason) -> \(label), mic tap reinstalled at \(newFormat.sampleRate) Hz/"
-            + "\(newFormat.channelCount) ch")
+            + "\(newFormat.channelCount) ch" + (attempt > 1 ? " (attempt \(attempt))" : ""))
         micErrorReported = false
     } catch {
-        guard attempt < 12 else {
-            engine.stop()
-            reportMicFailure("\(reason): mic could not be rebuilt, mic track stops here "
-                + "(system audio continues): \(error)")
-            return
-        }
-        micQueue.asyncAfter(deadline: .now() + 0.4) {
-            rebuildMic(reason: reason, generation: generation, attempt: attempt + 1)
-        }
+        fresh.inputNode.removeTap(onBus: 0)
+        fresh.stop()
+        retryMic(reason: reason, generation: generation, attempt: attempt,
+                 failure: "\(error)")
+    }
+}
+
+@Sendable func retryMic(reason: String, generation: Int, attempt: Int, failure: String) {
+    if attempt == micFastAttempts {
+        reportMicFailure("\(reason): mic still failing after ~5 s (\(failure)); "
+            + "retrying every 5 s, system audio continues")
+    }
+    let delay = attempt < micFastAttempts ? 0.4 : 5.0
+    micQueue.asyncAfter(deadline: .now() + delay) {
+        rebuildMic(reason: reason, generation: generation, attempt: attempt + 1)
     }
 }
 
@@ -629,13 +740,20 @@ func rebuildMic(reason: String, generation: Int, attempt: Int = 1) {
 }
 
 // Registered only when the mic track actually exists; there is nothing to
-// rebuild into otherwise. Held in a `let` because NotificationCenter does not
-// retain block observers.
-let micConfigObserver: NSObjectProtocol? = micWriter == nil ? nil :
-    NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
-                                           object: engine, queue: nil) { _ in
+// rebuild into otherwise. Held in a global because NotificationCenter does not
+// retain block observers, and re-pointed at each fresh engine a rebuild makes.
+var micConfigObserver: NSObjectProtocol?
+
+@Sendable func observeEngineConfiguration() {
+    if let micConfigObserver { NotificationCenter.default.removeObserver(micConfigObserver) }
+    micConfigObserver = NotificationCenter.default.addObserver(
+        forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+    ) { _ in
         micQueue.async { scheduleMicRebuild(reason: "audio engine configuration changed") }
     }
+}
+
+if micWriter != nil { micQueue.sync { observeEngineConfiguration() } }
 
 // Belt and braces: the configuration-change notification is the documented
 // signal, but it is not guaranteed to fire for every default-input switch, and
@@ -668,7 +786,7 @@ func stopAndExit() -> Never {
     micQueue.sync {
         micStopped = true
         if micWriter != nil {
-            inputNode.removeTap(onBus: 0)
+            engine.inputNode.removeTap(onBus: 0)
             engine.stop()
         }
     }

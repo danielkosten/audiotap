@@ -51,6 +51,23 @@ out restored both tracks in the same instant, which is what identified the cause
 
 Anything that pins a device ID and never re-reads it will lose a whole recording, quietly.
 
+Three more things follow from the same rule, and each one silently ruins a track rather than
+failing:
+
+- **The tap's format lies about the sample rate.** It always says 48 kHz. The aggregate device
+  runs at the output device's rate, and AirPods drop to 24 kHz once a call opens their mic, with no
+  change of default device at all. Labelled 48 kHz, that audio plays at double speed and the file
+  is half the meeting's length. The recorder reads the aggregate's real rate, and relabels the
+  stream in place when it changes.
+- **Rebuild the mic on a fresh `AVAudioEngine`, and never give up.** Restarting the old engine
+  after a device switch fails with -10868 until the next device change. A new engine negotiates
+  against the current device like a launch does. Retries are fast for about 5 s, then every 5 s
+  for as long as the recording runs.
+- **Pad gaps from the capture timestamps.** A chain that dies and comes back would glue the
+  two halves together, so everything after the gap sits early against the other track. Any gap over
+  50 ms between the hardware's own timestamps is filled with silence. Arrival time would not do: a
+  busy Mac delivers late buffers in a burst.
+
 ## Why two files instead of one
 
 The speakers carry everyone else; the mic only ever carries you. Kept apart, "who said what" is

@@ -2,8 +2,7 @@
 //
 // This is how meeting detection works without any permission at all: Core Audio
 // will tell you which bundle IDs hold the mic. When Zoom/Meet/Slack starts
-// listening, a meeting started. Granola does the same thing (its
-// `macos_mic_apps_with_devices.node` native module).
+// listening, a meeting started. Other commercial note-takers detect calls the same way.
 //
 // Deliberately NOT screen capture and NOT a tap — reading this property list
 // costs zero TCC permissions, so the detector can poll every few seconds
