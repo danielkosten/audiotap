@@ -98,12 +98,22 @@ func appHoldsMic(_ bundleID: String) -> Bool {
 
 struct Pill { let id: Int; let pid: pid_t; let frame: CGRect }
 
+// MARK: - PillFilter
+/// Is this Raycast window the Dictation pill? Pure, so tests/pill-filter-test.sh can check it.
+/// Raycast's HUD toast (what a no-view command such as Toggle Keyboard Brightness shows) sits on
+/// the same layer 101, but is 52 tall; the pill is 36. Height tells them apart, width does not:
+/// a toast is as wide as its text.
+func isDictationPill(layer: Int, width: CGFloat, height: CGFloat) -> Bool {
+    layer == 101 && width >= 60 && width <= 400 && height >= 20 && height <= 44
+}
+// MARK: - end PillFilter
+
 func findPill() -> Pill? {
     let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
     for w in list where (w[kCGWindowOwnerName as String] as? String) == "Raycast" {
-        guard (w[kCGWindowLayer as String] as? Int) == 101,
-              let b = w[kCGWindowBounds as String] as? [String: CGFloat],
-              let wd = b["Width"], let ht = b["Height"], wd >= 60, wd <= 400, ht >= 20, ht <= 80
+        guard let b = w[kCGWindowBounds as String] as? [String: CGFloat],
+              let wd = b["Width"], let ht = b["Height"],
+              isDictationPill(layer: w[kCGWindowLayer as String] as? Int ?? -1, width: wd, height: ht)
         else { continue }
         return Pill(id: w[kCGWindowNumber as String] as? Int ?? 0, pid: w[kCGWindowOwnerPID as String] as? pid_t ?? 0,
                     frame: CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: wd, height: ht))

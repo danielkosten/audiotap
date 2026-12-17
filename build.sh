@@ -33,6 +33,8 @@ codesign --force --sign - --identifier dev.audiotap.audiotap AudioTap.app
 if [[ "$(sw_vers -productVersion | cut -d. -f1)" -ge 26 ]]; then
   echo "testing the dictation-sidecar Control guard…"
   tests/hotkey-guard-test.sh >/dev/null || { tests/hotkey-guard-test.sh | grep FAIL; exit 1; }
+  echo "testing which Raycast windows count as the dictation pill…"
+  tests/pill-filter-test.sh >/dev/null || { tests/pill-filter-test.sh | grep FAIL; exit 1; }
   echo "building dictation-sidecar (live transcript panel, macOS 26+)…"
   swiftc -O dictation-sidecar.swift -o dictation-sidecar
   mkdir -p DictationSidecar.app/Contents/MacOS
